@@ -227,6 +227,10 @@ def parse_line(raw_line):
         result = parse_fields(line[len("RME_FIRMWARE ") :])
         result["record"] = "firmware_status"
         return result
+    if line.startswith("echo:RME_ERROR workflow=preflight "):
+        return dict(parse_fields(line[len("echo:RME_ERROR "):]), record="preflight_error")
+    if line.startswith("RME_PREFLIGHT "):
+        return dict(parse_fields(line[len("RME_PREFLIGHT "):]), record="preflight")
     if line.startswith("RME_REVIEW "):
         return dict(parse_fields(line[len("RME_REVIEW "):]), record="review")
     if line.startswith("RME_DIALOG "):

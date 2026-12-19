@@ -7,7 +7,8 @@ from .uploader import UploadError
 
 IDENTITIES = {
     (7, 1, 0): "coreone", (7, 10, 0): "coreone_indx",
-    (8, 1, 0): "coreonel", (3, 1, 0): "xl", (2, 1, 0): "mini",
+    (8, 1, 0): "coreonel", (8, 10, 0): "coreonel_indx",
+    (3, 1, 0): "xl", (2, 1, 0): "mini",
     (1, 4, 0): "mk4", (1, 3, 5): "mk3.5",
 }
 

@@ -183,11 +183,12 @@ class RealControlStartup(unittest.TestCase):
         self.assertEqual('active', p._state['workflow']['state'])
 
     def test_real_start_with_suppressed_scripts_and_delayed_events_holds_before_file(self):
-        for opted_out in (False, True):
-            with self.subTest(opted_out=opted_out), tempfile.TemporaryDirectory() as directory:
+        for opted_out, checks in ((False, False), (True, False), (False, True)):
+            with self.subTest(opted_out=opted_out, checks=checks), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'part.gcode'
                 path.write_text(('@pause\n; skip_validation\n; skip-rme-toolmapping\n' if opted_out else
-                                 '; filament_type = ASA;ASA\nM75\nG28 XY\nM870 C\n'))
+                                 '; filament_type = ASA;ASA\n; total toolchanges = 45\n'
+                                 'M862.4 P9.2.0\nM75\nG28 XY\nM870 C\n'))
                 p = RmeCompatibilityPlugin()
                 p._logger = logging.getLogger(__name__)
                 p._settings = Mock()
@@ -196,6 +197,9 @@ class RealControlStartup(unittest.TestCase):
                 p._settings.get_int.return_value = 0
                 p._state.update(supported=True, connected=True, machine={'logical_tools': 2})
                 p._state['session']['tool_review'] = 1
+                if checks:
+                    p._state['session'].update(preflight=1, wastebin=1, serial_prepare=1)
+                    p._startup_exchange = Mock(return_value=True)
                 p._file_manager = types.SimpleNamespace(
                     path_in_storage=lambda origin, name: Path(name).name,
                     path_on_disk=lambda origin, name: str(path))
@@ -251,6 +255,20 @@ class RealControlStartup(unittest.TestCase):
                     callback, args = deferred.pop(0)
                     callback(*args)
                     sent = list(c._send_queue.queue)
+                    if checks:
+                        job = p._serial_preview['id']
+                        self.assertIn(f'@RME PREFLIGHT BEGIN id={job} count=1 used=3 mapping=1 changes=45', sent)
+                        self.assertFalse(any(str(cmd).startswith('@RME REVIEW') for cmd in sent))
+                        for state in ('loading', 'warning', 'bucket', 'parking', 'empty'):
+                            p._handle_preflight(dict(record='preflight', id=job, state=state, next=0,
+                                                     fill=85, capacity=100, projected=23, threshold=90))
+                            self.assertEqual(c._job_on_hold.counter, 1)
+                            self.assertEqual(c._currentFile.getFilepos(), 0)
+                            self.assertNotIn('M75', list(c._send_queue.queue))
+                        p._handle_preflight(dict(record='preflight', id=job, state='ready'))
+                        sent = list(c._send_queue.queue)
+                        self.assertIn(f'@RME PREFLIGHT LINE id={job} n=0 data=M862.4%20P9.2.0', sent)
+                        p._startup_exchange.assert_not_called()
                     if opted_out:
                         self.assertFalse(c.job_on_hold)
                         self.assertEqual(sent, ['M110 N0'])
@@ -284,6 +302,9 @@ class RealControlStartup(unittest.TestCase):
                         self.assertFalse(c.job_on_hold)
                         self.assertIn('M75', list(c._send_queue.queue))
                         self.assertNotIn('G28 XY', list(c._send_queue.queue))
+                        if checks:
+                            self.assertEqual([item.args for item in p._startup_exchange.call_args_list],
+                                             [('PREPARE', job), ('RELEASE', job)])
                         p._settings.save.assert_not_called()
                 finally:
                     c._currentFile.close()

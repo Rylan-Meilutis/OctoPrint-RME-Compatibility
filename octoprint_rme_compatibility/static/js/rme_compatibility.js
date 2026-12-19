@@ -240,13 +240,13 @@ $(function () {
             var profileUpdated = parameters[4]._printerProfileUpdated;
             parameters[4]._printerProfileUpdated = function () {
                 var result = profileUpdated.apply(this, arguments);
-                if (RmePassiveTools.isIndx(self.state())) parameters[4].hasChamber(true);
+                if (RmePassiveTools.isIndx(self.state()) || self.tune().chamber_heater === 1) parameters[4].hasChamber(true);
                 return result;
             };
             var plotPresentationKey = null;
             self.state.subscribe(function (state) {
                 var indx = RmePassiveTools.isIndx(state);
-                if (indx) parameters[4].hasChamber(true);
+                if (indx || (state.tune || {}).chamber_heater === 1) parameters[4].hasChamber(true);
                 var key = indx ? "indx:" + String((state.active_tool || {}).physical) : "native";
                 if (key === plotPresentationKey) return;
                 plotPresentationKey = key;
@@ -389,6 +389,38 @@ $(function () {
         self.lightScreen = ko.observable(100);
         self.tuneSpeed = ko.observable(100);
         self.tuneFan = ko.observable(0);
+        self.bucketSummary = ko.pureComputed(function () {
+            var t = self.tune();
+            if (!(t.bucket_capacity > 0) || !(t.bucket_threshold > 0) || !(t.bucket_tenths >= 0)) return "";
+            return "Purge bucket: " + (t.bucket_tenths / 10).toFixed(1) + " / " + t.bucket_capacity +
+                " pellet equivalents. Pause threshold: " + t.bucket_threshold + ".";
+        });
+        self.heaterStatus = ko.pureComputed(function () {
+            var t = self.tune();
+            if (t.heater_fault) return "Active Heater fault. Check the printer before continuing.";
+            if (t.heater_held) return "Active Heater on hold. Check the printer.";
+            if (t.chamber_heater !== 1) return "";
+            return "Active Heater detected" + (t.chamber_limit > 0 ? " · chamber limit " + t.chamber_limit + " °C" : "");
+        });
+        self.xlFanRows = [
+            {kind: "enclosure_min_pwm", label: "Enclosure fan minimum", draft: ko.observable("")},
+            {kind: "heater_fan_pwm", label: "Active Heater fans", draft: ko.observable("")}
+        ];
+        self.xlFanValue = function (row) {
+            var raw = self.tune()[row.kind];
+            return raw === -1 ? "Auto" : raw >= 0 && raw <= 255 ? Math.round(raw * 100 / 255) + "%" : "";
+        };
+        self.xlFanManualEnabled = function (row) {
+            var t = self.tune();
+            return self.tuneEnabled() && (row.kind !== "heater_fan_pwm" || (t.chamber_heater === 1 && !t.heater_held && !t.heater_fault));
+        };
+        self.setXlFan = function (row) {
+            if (self.xlFanManualEnabled(row) && /^\d{1,3}$/.test(row.draft()) && Number(row.draft()) <= 100)
+                self.command("set_print_override", {kind: row.kind, value: Number(row.draft())});
+        };
+        self.resetXlFan = function (row) {
+            self.command("set_print_override", {kind: row.kind, value: "auto"});
+        };
         self.tuneFlows = ko.observableArray([]);
         self.dashboardWidgetOptions = [
             {key: "dashboard_rme_progress", title: "RME workflow progress circle", initial: true},
@@ -882,6 +914,23 @@ $(function () {
 
         self.prompt = ko.pureComputed(function () { return self.state().prompt || {}; });
         self.hasFirmwarePrompt = ko.pureComputed(function () { return self.prompt().kind === "firmware"; });
+        self.hasPreflight = ko.pureComputed(function () { return self.prompt().kind === "preflight"; });
+        self.preflightActions = ko.pureComputed(function () {
+            var p = self.prompt();
+            if (p.kind !== "preflight") return [];
+            var labels = {abort: "Cancel print", continue: "Continue", empty: "Empty bucket",
+                ignore: "Ignore for this print", done: "Bucket emptied and installed",
+                print: p.stage === "bucket" ? "Print with monitoring" : "Print anyway"};
+            return (p.actions || []).map(function (action) {
+                return {label: labels[action], data: {id: p.preflight_id, stage: p.stage, action: action}};
+            });
+        });
+        self.respondPreflight = function (entry) {
+            self.command("respond_preflight", entry.data);
+        };
+        self.showPreflight = function () {
+            if (self.hasPreflight()) $("#rme-print-check").modal("show");
+        };
         self.hasToolmapPrompt = ko.pureComputed(function () { return self.prompt().kind === "toolmap"; });
         self.promptMessage = ko.pureComputed(function () { return self.prompt().message || "Printer action required"; });
         self.promptActions = ko.pureComputed(function () { return self.prompt().actions || []; });
@@ -1273,6 +1322,7 @@ $(function () {
             return self.hasToolmapPrompt() || self.hasFirmwarePrompt();
         });
         self.navbarModeText = ko.pureComputed(function () {
+            if (self.hasPreflight()) return self.preflightActions().length ? "Review print checks" : "Checking print";
             if (self.transportRecoveryRequired()) return "Printer reboot required";
             if (self.hasToolmapPrompt()) return "Tool mapping required";
             if (self.hasFirmwarePrompt()) return "Printer action required";
@@ -1697,6 +1747,14 @@ $(function () {
                 }
             }
             var prompt = value.prompt || {};
+            if (prompt.kind === "preflight") {
+                if (prompt.actions && prompt.actions.length && (oldPrompt.kind !== "preflight" ||
+                        oldPrompt.preflight_id !== prompt.preflight_id || oldPrompt.stage !== prompt.stage)) {
+                    self.showPreflight();
+                }
+            } else if (oldPrompt.kind === "preflight") {
+                $("#rme-print-check").modal("hide");
+            }
             self.updateToolmapNotice(prompt);
             self.updateFirmwareRecoveryNotice(value.workflow, prompt);
             // Jobs normally have the same tool count. Do not carry disabled or
@@ -2428,6 +2486,7 @@ $(function () {
             self.installContinuousPrintMaterialWarning();
             // Keep the bound editor outside tab overflow/transform containers.
             $("#rme-tool-mapping").detach().appendTo(document.body);
+            $("#rme-print-check").detach().appendTo(document.body);
             self.installDashboardHeight();
             self.installDashboardWidgets();
             self.renderDashboardSensors();

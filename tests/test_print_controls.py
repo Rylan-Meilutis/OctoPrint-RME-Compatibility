@@ -9,6 +9,28 @@ from octoprint_rme_compatibility.protocol import parse_line
 
 
 class PrintControlsTests(unittest.TestCase):
+    def test_xl_automatic_and_minimum_fans_are_capability_gated(self):
+        for kind, port in (("heater_fan_pwm", 9), ("enclosure_min_pwm", 3)):
+            for value, suffix in (("auto", "R"), (50, "S128"), (100, "S255")):
+                p = self.plugin()
+                with self.assertRaises(ValueError):
+                    p._set_print_override(dict(kind=kind, value=value))
+                p._handle_record(parse_line("RME_TUNE chamber_heater=1 heater_held=0 heater_fault=0 chamber_limit=60 "
+                                             "heater_fan_pwm=-1 enclosure_min_pwm=-1"))
+                p._set_print_override(dict(kind=kind, value=value))
+                self.assertEqual(self.commands.pop(), "M106 P%d %s" % (port, suffix))
+                p._state["tune"]["updated"] = 0
+                with self.assertRaises(ValueError):
+                    p._set_print_override(dict(kind=kind, value=value))
+        p = self.plugin()
+        p._handle_record(parse_line("RME_TUNE chamber_heater=1 heater_held=1 heater_fault=1 heater_fan_pwm=64 "
+                                     "bucket_tenths=15 bucket_capacity=2000 bucket_threshold=1800"))
+        self.assertEqual(p._state["tune"]["bucket_tenths"], 15)
+        with self.assertRaises(ValueError):
+            p._set_print_override(dict(kind="heater_fan_pwm", value=10))
+        p._set_print_override(dict(kind="heater_fan_pwm", value="auto"))
+        self.assertEqual(self.commands, ["M106 P9 R"])
+
     def test_dock_fan_live_path_and_old_firmware_fallback(self):
         for live in (False, True):
             for percent, pwm in ((0, 0), (10, 26), (29, 74), (100, 255)):

@@ -10,6 +10,8 @@ that would otherwise trigger unnecessary SpoolManager sidebar/editor rebuilds.
 Actual tool, offset and volume changes continue to propagate normally.
 
 Print setup: [per-print tool mapping, fallback spools and Auto PA](docs/print-preparation.md).
+With [9.2.0-RME](https://github.com/Rylan-Meilutis/Prusa-Firmware-Buddy/releases/tag/v9.2.0-RME), answer firmware compatibility and purge bucket prompts from either the printer or OctoPrint. The RME tab also shows live bucket fill and XL chamber heater/fan features where supported.
+
 Reported pause reasons appear above OctoPrint's main progress bar and in the
 RME tab only while paused; resuming hides the banner and job completion clears
 it. The last genuine reason remains in job-local diagnostic state until completion.

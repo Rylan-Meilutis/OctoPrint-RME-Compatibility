@@ -51,6 +51,7 @@ from . import object_safety
 from .startup_analysis import BackgroundAnalysis
 from .progress import progress_command
 from . import tool_changes
+from . import serial_preview
 from .mesh_area import analyze as analyze_mesh_area, is_adaptive_probe
 from .completion_snapshot import CompletionSnapshot
 from .pause_reason import PauseReason
@@ -160,6 +161,7 @@ class RmeCompatibilityPlugin(
         self._startup_analysis = BackgroundAnalysis()
         self._toolmap_review_completed = False
         self._toolmap_review_processing = None
+        self._serial_preview = None
         self._toolmap_review_prompt = None
         self._toolmap_validating = False
         self._startup_request = None
@@ -665,6 +667,7 @@ class RmeCompatibilityPlugin(
             "respond": ["action"],
             "stuck": ["action"],
             "apply_toolmap": ["mapping", "enabled"],
+            "respond_preflight": ["id", "stage", "action"],
             "cancel_object": ["id", "file", "job_id"],
             "reset_toolmap": [],
             "apply_machine_profile": [],
@@ -786,12 +789,16 @@ class RmeCompatibilityPlugin(
             if error:
                 raise ValueError(error)
             implementation.cancel_object(data["id"])
+        elif command == "respond_preflight":
+            self._respond_preflight(data)
         elif command == "apply_toolmap":
             prompt = self._toolmap_review_prompt or self._state.get("prompt") or {}
             if prompt.get("review_id") and data.get("review_id") != prompt["review_id"]:
                 raise ValueError("This mapping review belongs to a different print; refresh before confirming")
             self._apply_toolmap(data["mapping"], bool(data["enabled"]), release_hold=True, fallbacks=data.get("fallbacks"))
         elif command == "reset_toolmap":
+            if self._serial_preview:
+                raise ValueError("Complete printer checks before changing mapping")
             if (self._state.get("prompt") or {}).get("spooljoin_review"):
                 raise ValueError("Confirm the per-print fallback review before continuing")
             self._validate_material_mapping({}, False)
@@ -2086,10 +2093,11 @@ class RmeCompatibilityPlugin(
             self._prepare_completion_move()
             with self._state_lock:
                 needs_review = (self._state.get("supported")
-                    and int(self._state.get("machine", {}).get("logical_tools", 0)) > 1
                     and self._toolmap_preflight_decision is not False
-                    and (self._settings.get_boolean(["prompt_toolmap_on_print"])
-                         or self._state.get("spooljoin", {}).get("supported") is True))
+                    and (self._state.get("session", {}).get("preflight") == 1 or (
+                        int(self._state.get("machine", {}).get("logical_tools", 0)) > 1
+                        and (self._settings.get_boolean(["prompt_toolmap_on_print"])
+                             or self._state.get("spooljoin", {}).get("supported") is True))))
                 if needs_review and not (self._toolmap_hold_active or self._toolmap_review_completed):
                     raise RuntimeError("Required RME mapping review was not held")
                 self._preflight_start_ready = True
@@ -2137,7 +2145,7 @@ class RmeCompatibilityPlugin(
             # Keep real file commands and all established-print updates intact.
             host_starting = getattr(self._printer, "get_state_id", lambda: None)() == "STARTING"
             with self._state_lock:
-                review_waiting = self._toolmap_hold_active and not self._preflight_start_ready
+                review_waiting = self._toolmap_hold_active
             if host_starting or review_waiting:
                 return (None,)
         implementation = self._cancel_object_implementation()
@@ -2345,7 +2353,7 @@ class RmeCompatibilityPlugin(
                     self._startup_reply = bool(record.get("accepted"))
                     self._startup_reply_ready.set()
             return
-        if kind == "review":
+        if kind in ("review", "preflight", "preflight_error"):
             with self._state_lock:
                 self._toolmap_review_records.put(dict(record))
                 start_worker = not self._toolmap_review_worker
@@ -2409,6 +2417,8 @@ class RmeCompatibilityPlugin(
                         self._toolmap_probe_sent = True
                         follow_up.append("@RME TOOLMAP QUERY")
             elif kind == "session":
+                self._state["session"]["wastebin"] = int(record.get("wastebin", 0))
+                self._state["session"]["preflight"] = int(record.get("preflight", 0))
                 self._state["session"]["tool_review"] = int(record.get("tool_review", 0))
                 self._state["session"]["material_repair"] = int(record.get("material_repair", 0))
                 if record.get("preferred_baud"):
@@ -2683,6 +2693,18 @@ class RmeCompatibilityPlugin(
                         message = ("Tool offset calibration failed; calibration has not passed. "
                                    "Choose from the recovery actions reported by the printer.")
                     self._state["workflow"] = dict(record, message=message, received_at=int(time.time()))
+                elif route == "waste_bin":
+                    message = {
+                        "parking": "Parking to empty the purge bucket.",
+                        "full": ("Purge bucket full. Empty and reinstall it before choosing Done. "
+                                 "Ignore disables monitoring for this print only."),
+                        "empty": "Empty and reinstall the purge bucket before choosing Done.",
+                        "raising_bed": "Raising the bed after emptying the purge bucket.",
+                        "heating": "Reheating the nozzle after emptying the purge bucket.",
+                        "purging": "Priming the nozzle after emptying the purge bucket.",
+                        "returning": "Returning to the print after emptying the purge bucket.",
+                    }.get(record.get("phase"), "Check the purge bucket on the printer.")
+                    self._state["workflow"] = dict(record, message=message, received_at=int(time.time()))
                 elif route == "collision":
                     if record.get("phase") == "inspection":
                         message = ("Collision detected. Inspect the print and clear obstructions. "
@@ -2692,7 +2714,7 @@ class RmeCompatibilityPlugin(
                     else:
                         message = "Collision recovery: checking XY position before resuming."
                     self._state["workflow"] = dict(record, message=message, received_at=int(time.time()))
-                elif str((self._state.get("workflow") or {}).get("workflow", "")).startswith("indx"):
+                elif str((self._state.get("workflow") or {}).get("workflow", "")).startswith(("indx", "waste_bin")):
                     self._state["workflow"] = None
                 if route == "indx_slot_selection" and record.get("phase") == "select_slot" and record.get("state") == "active":
                     self._state["prompt"] = {
@@ -2705,7 +2727,9 @@ class RmeCompatibilityPlugin(
             elif kind == "prompt":
                 # A native/background Ok prompt must not replace a job-owned
                 # mapping/fallback decision (and cause PrintStarted to reopen it).
-                if self._toolmap_hold_active and not self._toolmap_validating and (self._state.get("dialog") or {}).get("workflow") == "tool_mapping":
+                if self._serial_preview:
+                    pass  # Generic DIALOG/QUERY has neither the job nor the warning stage.
+                elif self._toolmap_hold_active and not self._toolmap_validating and (self._state.get("dialog") or {}).get("workflow") == "tool_mapping":
                     self._state["prompt"] = self._toolmap_review_prompt or self._state.get("prompt")
                 elif self._toolmap_hold_active and (
                         record["actions"] == ["Abort", "Print"] or
@@ -2749,6 +2773,8 @@ class RmeCompatibilityPlugin(
                 keys = ("speed", "fan", "dock_fan", "dock_rpm", "heatbreak_pwm", "heatbreak_rpm", "part_fan_rpm",
                         "controller_fan_pwm", "controller_fan_rpm", "heatbreak_temp", "buddy_mcu", "buddy_board",
                         "head_mcu", "head_board", "head_ambient", "chamber_temp",
+                        "bucket_tenths", "bucket_capacity", "bucket_threshold",
+                        "enclosure_min_pwm", "chamber_heater", "chamber_limit", "heater_held", "heater_fault", "heater_fan_pwm",
                         "progress_percent", "progress_remaining", "host_percent", "stealth", "auto_pa", "printing", "light", "lcd", "screen_print", "chamber_print", "status_print", "material_cooling", "print_filter", "post_filter", "pellet_ejection_entry_only") + tuple("F%d" % i for i in range(capacity))
                 changes = {key: record[key] for key in keys if key in record}
                 if partial:
@@ -3048,7 +3074,9 @@ class RmeCompatibilityPlugin(
                     del errors[:-10]
             # Nested native filament dialogs can temporarily own the host UI,
             # without destroying/recreating the job's mapping/fallback review.
-            if self._toolmap_hold_active and not self._toolmap_validating and self._state.get("prompt") is None and self._toolmap_review_prompt:
+            if self._serial_preview:
+                self._state["prompt"] = self._serial_preview["prompt"]
+            elif self._toolmap_hold_active and not self._toolmap_validating and self._state.get("prompt") is None and self._toolmap_review_prompt:
                 self._state["prompt"] = self._toolmap_review_prompt
         # The receive hook must remain memory-only; persistence and websocket
         # publication happen after returning control to OctoPrint's RX loop.
@@ -4245,7 +4273,10 @@ class RmeCompatibilityPlugin(
                     next_keepalive = time.monotonic() + 10
                     with self._state_lock:
                         review_id = (self._state.get("prompt") or {}).get("review_id")
-                    if review_id:
+                        check = self._serial_preview
+                    if check:
+                        self._poll_preflight(check)
+                    elif review_id:
                         self._send_priority_services(["@RME REVIEW QUERY id=%d" % review_id], "tool_review")
                     if active:
                         self._send_session_command("@RME SESSION KEEPALIVE")
@@ -4383,10 +4414,24 @@ class RmeCompatibilityPlugin(
             capacity = min(8, int(self._state["machine"].get("tool_capacity", 0)))
         kind = data.get("kind")
         raw = str(data.get("value", ""))
-        if not re.fullmatch(r"\d{1,3}", raw):
+        xl_fan = kind in ("enclosure_min_pwm", "heater_fan_pwm")
+        automatic = xl_fan and raw == "auto"
+        if not automatic and not re.fullmatch(r"\d{1,3}", raw):
             raise ValueError("Override must be a whole number")
-        value = int(raw)
-        if kind == "speed" and 10 <= value <= 300:
+        value = 0 if automatic else int(raw)
+        if xl_fan and value <= 100:
+            # -1 is Auto, -2 is absent. Never send P3 to another machine:
+            # e.g. CORE One assigns it a different fan.
+            tune = self._state.get("tune", {})
+            if (time.time() - tune.get("updated", 0) >= 15 or type(tune.get(kind)) is not int
+                    or not -1 <= tune[kind] <= 255):
+                raise ValueError("This printer does not report the requested XL fan")
+            heater = kind == "heater_fan_pwm"
+            if heater and (tune.get("chamber_heater") != 1 or
+                           (not automatic and (tune.get("heater_held") or tune.get("heater_fault")))):
+                raise ValueError("Active Heater unavailable; check the printer")
+            command = "M106 P%d %s" % (9 if heater else 3, "R" if automatic else "S%d" % ((value * 255 + 50) // 100))
+        elif kind == "speed" and 10 <= value <= 300:
             command = "M220 S%d" % value
         elif kind == "fan" and 0 <= value <= 100:
             if not 0 <= self._state.get("tune", {}).get("fan", -1) <= 255:
@@ -4560,6 +4605,8 @@ class RmeCompatibilityPlugin(
         validate(requirements, loaded, mapping, enabled)
 
     def _apply_toolmap(self, mapping, enabled, release_hold=False, fallbacks=None):
+        if self._serial_preview:
+            raise ValueError("Complete printer checks before changing mapping")
         machine = self._state.get("machine", {})
         count = int(machine.get("logical_tools", 0))
         normalized = {int(key): int(value) for key, value in mapping.items()}
@@ -4621,7 +4668,7 @@ class RmeCompatibilityPlugin(
                     self._state["prompt"] = None
                 self._state["startup"] = dict(phase="validating", message="Validating nozzle and filament…")
                 prepare = self._state.get("session", {}).get("serial_prepare") == 1
-                preparation_id = (review_id or (uuid.uuid4().int & 0xffffffff) or 1) if prepare else None
+                preparation_id = (prompt.get("preflight_id") or review_id or (uuid.uuid4().int & 0xffffffff) or 1) if prepare else None
                 self._startup_preparation_id = preparation_id
             self._schedule_publish()
             def current_start():
@@ -4688,7 +4735,10 @@ class RmeCompatibilityPlugin(
             self._startup_request = (job_id, action)
             self._startup_reply = None
             self._startup_reply_ready.clear()
-        self._send_priority_services(["@RME SESSION %s id=%d" % (action, job_id)], "startup")
+            prompt = self._toolmap_review_prompt or {}
+            checked = action == "PREPARE" and prompt.get("preflight_id") == job_id
+        self._send_priority_services(["@RME SESSION %s id=%d%s" % (
+            action, job_id, " checked=1" if checked else "")], "startup")
         if not self._startup_reply_ready.wait(5):
             self._logger.error("RME startup %s was not acknowledged; keeping job blocked", action)
             return False
@@ -4907,7 +4957,7 @@ class RmeCompatibilityPlugin(
         except (OSError, UnicodeError, AttributeError, TypeError):
             return False
 
-    def _selected_job_has_executable_gcode(self):
+    def _selected_job_has_executable_gcode(self, *, honor_mapping_optout=True):
         """Return false only when the selected text job is provably inert.
 
         Continuous Print uses small, comment-only ``*.gcode`` control jobs to
@@ -4937,7 +4987,7 @@ class RmeCompatibilityPlugin(
             with open(local_path, "r", encoding="utf-8-sig", errors="replace") as job_file:
                 for raw_line in job_file:
                     code, separator, comment = raw_line.partition(";")
-                    if not code.strip() and separator and comment.strip().lower() in {
+                    if honor_mapping_optout and not code.strip() and separator and comment.strip().lower() in {
                         "skip-rme-toolmapping", "skip-rme-spoolmapping",
                     }:
                         self._logger.info(
@@ -4979,7 +5029,7 @@ class RmeCompatibilityPlugin(
     def _prepare_toolmap_prompt_serialized(
         self, payload=None, record_preflight=False, reuse_preflight=False
     ):
-        """Hold a multi-tool local job before any of its queued G-code is sent."""
+        """Hold local jobs through firmware checks and, if needed, mapping."""
         with self._state_lock:
             supported = self._state["supported"]
             count = int(self._state.get("machine", {}).get("logical_tools", 0))
@@ -4987,8 +5037,10 @@ class RmeCompatibilityPlugin(
             preflight_started = self._preflight_gate_started
             preflight_decision = self._toolmap_preflight_decision
             completed = self._toolmap_review_completed
-        if not supported or count <= 1:
+            checks = self._state.get("session", {}).get("preflight") == 1
+        if not supported or (count <= 1 and not checks):
             return
+        count = max(1, count)
         if reuse_preflight and completed:
             return
 
@@ -4997,10 +5049,19 @@ class RmeCompatibilityPlugin(
         # plugin may have replaced or cleared the selected control job. Reuse
         # the inspected decision instead of conservatively turning an explicit
         # opt-out (or inert Continuous Print helper) back into a mapping hold.
+        mapping_optout = False
         if reuse_preflight and preflight_started and preflight_decision is not None:
             has_executable_gcode = preflight_decision
         else:
             has_executable_gcode = self._selected_job_has_executable_gcode()
+            if checks:
+                if self._selected_job_is_host_control_macro():
+                    has_executable_gcode = False
+                elif not has_executable_gcode:
+                    # A mapping opt-out cannot opt an actual print out of
+                    # hardware compatibility and purge bucket checks.
+                    mapping_optout = True
+                    has_executable_gcode = self._selected_job_has_executable_gcode(honor_mapping_optout=False)
             if record_preflight:
                 with self._state_lock:
                     self._toolmap_preflight_decision = has_executable_gcode
@@ -5021,7 +5082,9 @@ class RmeCompatibilityPlugin(
                     mapping[logical] = destination
                     remaining.remove(destination)
         spooljoin_review = self._state.get("spooljoin", {}).get("supported") is True
-        if self._settings.get_boolean(["prompt_toolmap_on_print"]) or spooljoin_review:
+        show_mapping = count > 1 and not mapping_optout and (
+            self._settings.get_boolean(["prompt_toolmap_on_print"]) or spooljoin_review)
+        if show_mapping or checks:
             with self._state_lock:
                 existing = self._state.get("prompt") or {}
                 already_held = self._toolmap_hold_active
@@ -5035,6 +5098,8 @@ class RmeCompatibilityPlugin(
             if not held:
                 self._logger.error("Could not hold print for RME tool mapping")
                 return
+            with self._state_lock:
+                self._toolmap_hold_active = True
             timeout = max(0, min(86400, int(
                 self._settings.get_int(["toolmap_timeout_seconds"]) or 0
             )))
@@ -5049,7 +5114,19 @@ class RmeCompatibilityPlugin(
                         self._file_manager.path_on_disk(file_info.get("origin"), path), count)
             except (OSError, AttributeError, TypeError, ValueError):
                 self._logger.info("Slicer material/color metadata unavailable for mapping")
+            if checks:
+                try:
+                    path = file_info.get("path") or file_info.get("name")
+                    if not path or file_info.get("origin") != "local":
+                        raise ValueError("The selected local print file could not be identified")
+                    disk = self._file_manager.path_on_disk("local", path)
+                    preview = serial_preview.read_preview(disk, count, requirements)
+                except (OSError, AttributeError, TypeError, ValueError) as exc:
+                    self._fail_preflight("Cannot check selected G-code: %s" % exc)
+                    return
             with self._state_lock:
+                if not self._toolmap_hold_active:
+                    return
                 skip_mapping = recent_mapping_valid(file_info, now, requirements,
                     self._state.get("loaded_filaments") or [], mapping, bool(current_toolmap.get("enabled")))
                 self._toolmap_hold_active = True
@@ -5072,6 +5149,26 @@ class RmeCompatibilityPlugin(
                     "remaining_seconds": timeout if timeout else None,
                 }
                 self._toolmap_review_prompt = self._state["prompt"]
+                if checks:
+                    job_id = (uuid.uuid4().int & 0x7fffffff) or 1
+                    self._toolmap_review_prompt["preflight_id"] = job_id
+                    self._toolmap_review_prompt["deadline"] = None
+                    prompt = serial_preview.prompt(dict(id=job_id, state="loading"))
+                    self._serial_preview = dict(
+                        id=job_id, preview=preview, prompt=prompt, begun=False, sent=None, retries=0,
+                        show_mapping=show_mapping, apply_default=count > 1 and not mapping_optout,
+                        native_mapping=show_mapping and self._can_open_native_review(requirements))
+                    check = self._serial_preview
+                    check["counting"] = (self._state["session"].get("wastebin") == 1
+                                         and preview["changes"] is None and count > 1)
+                    self._state["prompt"] = prompt
+            if checks:
+                if check["counting"]:
+                    self._defer(self._count_preview_changes, check, disk, count)
+                else:
+                    self._poll_preflight(check)
+                self._defer(self._persist_and_publish)
+                return
             self._start_toolmap_timeout()
             self._start_native_tool_review()
             self._defer(self._persist_and_publish)
@@ -5090,9 +5187,11 @@ class RmeCompatibilityPlugin(
             self._startup_boundary_holds.clear()
             prompt = self._state.get("prompt")
             review_id = (self._toolmap_review_prompt or prompt or {}).get("review_id")
+            preflight_id = (self._toolmap_review_prompt or prompt or {}).get("preflight_id")
+            self._serial_preview = None
             self._toolmap_review_prompt = None
             self._toolmap_review_begin_pending = None
-            was_toolmap = prompt and prompt.get("kind") == "toolmap"
+            was_toolmap = prompt and prompt.get("kind") in ("toolmap", "preflight")
             if was_toolmap:
                 self._state["prompt"] = None
             held = self._toolmap_hold_active
@@ -5114,6 +5213,11 @@ class RmeCompatibilityPlugin(
                         self._send_priority_services(["@RME SESSION ABORT id=%d" % preparation_id], "startup")
                     except Exception:
                         self._logger.warning("Could not send startup abort during cancellation; releasing the host review hold", exc_info=True)
+                if preflight_id and not native_complete and self._state.get("connected"):
+                    try:
+                        self._send_priority_service("@RME PREFLIGHT CANCEL id=%d" % preflight_id, "preflight")
+                    except Exception:
+                        self._logger.debug("Could not cancel serial preview", exc_info=True)
                 if review_id and not native_complete and self._state.get("connected"):
                     try:
                         self._send_priority_services(["@RME REVIEW CANCEL id=%d" % review_id], "tool_review")
@@ -5130,22 +5234,164 @@ class RmeCompatibilityPlugin(
         elif was_toolmap:
             self._persist_and_publish()
 
+    def _can_open_native_review(self, requirements):
+        # Don't defer hardware checks to a mapper we cannot populate.
+        return bool(self._state.get("session", {}).get("tool_review") and requirements
+                    and all(re.fullmatch(r"[A-Za-z0-9_+.-]{1,7}", str(row.get("material", "")))
+                            for row in requirements))
+
+    def _count_preview_changes(self, check, path, count):
+        try:
+            selections = self._startup_analysis.wait_for_tool_index(path, tool_changes.read_selections, count)
+            if selections is None:
+                raise ValueError("Could not index tool changes for purge bucket checks")
+            total = tool_changes.remaining(selections, 0)["total"]
+            # The header may only contain the initial pickup. Include tools
+            # first selected later in the file when checking nozzle hardware.
+            selected = sum(1 << tool for tool in {tool for _, tool in selections})
+            with self._state_lock:
+                if self._serial_preview is not check or not self._toolmap_hold_active:
+                    return
+                check["preview"]["used"] |= selected
+                check["preview"]["changes"] = min(total, 65535)
+                check["counting"] = False
+            self._poll_preflight(check)
+        except Exception as exc:
+            self._fail_preflight(str(exc), check["id"])
+
+    def _poll_preflight(self, check):
+        with self._state_lock:
+            if (not check or check.get("failed") or check.get("counting")
+                    or self._serial_preview is not check or not self._toolmap_hold_active):
+                return
+            begun = check["begun"]
+            job_id = check["id"]
+            check["retries"] = check.get("retries", 0) + 1
+            timed_out = check["retries"] > 6
+        if timed_out:
+            self._fail_preflight("No response to printer checks. Check the connection before restarting the print.", job_id)
+            return
+        if begun:
+            self._send_priority_service("@RME PREFLIGHT QUERY id=%d" % job_id, "preflight")
+        else:
+            # A lost BEGIN can be replayed without replacing LCD decisions.
+            self._send_commands([serial_preview.begin(check["preview"], job_id, check["native_mapping"])])
+
+    def _respond_preflight(self, data):
+        with self._state_lock:
+            check = self._serial_preview
+            action = data["action"]
+            if (not check or check.get("failed") or not self._toolmap_hold_active or data["id"] != check["id"]
+                    or data["stage"] != check["prompt"]["stage"]
+                    or action not in check["prompt"]["actions"]):
+                raise ValueError("That printer check has already changed. Refresh the prompt.")
+            command = "@RME PREFLIGHT RESPOND id=%d stage=%s action=%s" % (
+                check["id"], check["prompt"]["stage"], action)
+        # Also works while M1986 is waiting in the printer's idle loop.
+        self._send_priority_service(command, "preflight")
+
+    def _fail_preflight(self, reason, job_id=None):
+        with self._state_lock:
+            prompt = self._toolmap_review_prompt or {}
+            if not self._toolmap_hold_active or (job_id and prompt.get("preflight_id") != job_id):
+                return
+            self._state["errors"].append({"message": reason, "time": int(time.time())})
+            del self._state["errors"][:-10]
+            self._preflight_cancelled_token = self._preflight_start_token
+            if self._serial_preview:
+                self._serial_preview["failed"] = True
+            if prompt:
+                prompt["failed"] = True
+            token = self._preflight_start_token
+        self._logger.error("RME print preflight stopped: %s", reason)
+        self._schedule_publish()
+        # Normal PrintCancelling/Cancelled cleanup releases the hold. Never
+        # release a failed check into a still-running G-code sender.
+        def cancel_failed_job():
+            with self._state_lock:
+                if not self._toolmap_hold_active or token != self._preflight_start_token:
+                    return
+            self._printer.cancel_print()
+        self._defer(cancel_failed_job)
+
+    def _handle_preflight(self, record):
+        job_id = record.get("id")
+        state = record.get("state")
+        commands = None
+        failure = None
+        with self._state_lock:
+            check = self._serial_preview
+            pending = self._toolmap_review_prompt or {}
+            if not self._toolmap_hold_active or pending.get("failed") or job_id != pending.get("preflight_id"):
+                return
+            # Web SUBMIT asks firmware to check the selected physical tools.
+            # LCD submissions already ran the native tool confirmation.
+            if (not check and job_id and pending.get("review_id") == job_id
+                    and state in ("mapped_warning", "mapped_fatal")
+                    and pending.get("native_state") in ("editing", "checking")):
+                self._toolmap_timer_generation += 1
+                pending["deadline"] = None
+                self._serial_preview = check = dict(id=job_id, begun=True, mapped=True, show_mapping=True)
+            if not check or job_id != check["id"] or check.get("failed"):
+                return
+            check["retries"] = 0
+            if record["record"] == "preflight_error":
+                code = record.get("code")
+                if code == "printer_busy" and not check["begun"]:
+                    check["prompt"]["message"] = "Printer busy. Finish the open printer dialog or cancel the print."
+                else:
+                    failure = "Printer could not check the print file: %s" % code
+            elif state == "cancelled":
+                failure = "Print cancelled during printer checks"
+            elif state == "ready":
+                self._serial_preview = None
+                self._state["prompt"] = pending if check["show_mapping"] else None
+                if pending["timeout_seconds"] and not pending["timer_paused"]:
+                    pending["deadline"] = int(time.time()) + pending["timeout_seconds"]
+            elif state in serial_preview.ACTIONS:
+                if state.startswith("mapped_") != bool(check.get("mapped")):
+                    return
+                check["begun"] = True
+                check["prompt"] = self._state["prompt"] = serial_preview.prompt(record)
+                if state == "loading":
+                    now = time.monotonic()
+                    # A duplicate BEGIN may have overtaken an in-flight batch.
+                    if check["sent"] is None or now - check["sent"] >= 5:
+                        commands = serial_preview.lines(check["preview"], job_id, int(record["next"]))
+                        check["sent"] = now
+            else:
+                failure = "Unknown printer check: %s" % state
+        if failure:
+            self._fail_preflight(failure, job_id)
+            return
+        if commands:
+            self._send_commands(commands)
+        if state == "ready":
+            if check.get("mapped"):
+                # Keep the counted hold until the reviewed revision commits.
+                pass
+            elif check["show_mapping"]:
+                self._start_toolmap_timeout()
+                self._start_native_tool_review()
+            else:
+                if check["apply_default"]:
+                    self._apply_toolmap(pending["mapping"], self._settings.get_boolean(["default_toolmap_enabled"]))
+                if self._start_approved_serial_job():
+                    self._release_toolmap_hold(native_complete=True)
+        self._persist_and_publish()
+
     def _start_native_tool_review(self):
         """Feature-detected LCD review; legacy firmware retains the host gate."""
         with self._state_lock:
-            if not self._toolmap_hold_active or self._toolmap_validating:
+            if not self._toolmap_hold_active or self._toolmap_validating or self._serial_preview:
                 return
             prompt = self._toolmap_review_prompt or self._state.get("prompt") or {}
             if prompt.get("native_state") == "blocked":
                 return
             requirements = prompt.get("requirements") or []
-            if not self._state.get("session", {}).get("tool_review") or not requirements:
+            if not self._can_open_native_review(requirements):
                 return
-            # Firmware filament names are bounded; do not truncate a composite
-            # material into a different polymer or interpolate command syntax.
-            if any(not re.fullmatch(r"[A-Za-z0-9_+.-]{1,7}", str(row.get("material", ""))) for row in requirements):
-                return
-            review_id = prompt.get("review_id") or (uuid.uuid4().int & 0x7fffffff) or 1
+            review_id = prompt.get("review_id") or prompt.get("preflight_id") or (uuid.uuid4().int & 0x7fffffff) or 1
             now = time.monotonic()
             last = self._toolmap_review_last_begin
             # A QUERY can overtake normal FIFO commands. Its old completed ID
@@ -5165,6 +5411,8 @@ class RmeCompatibilityPlugin(
             enabled = prompt["enabled"]
         commands = ["@RME REVIEW BEGIN id=%d mapping=%s enabled=%d" %
                     (review_id, ",".join(str(mapping[i]) for i in range(int(prompt["count"]))), enabled)]
+        if prompt.get("preflight_id"):
+            commands[0] += " checked=1"
         # Older connectors can open review from PrintStarted before the
         # synchronous startup gate runs. Keep the same repair-before-review
         # ordering on that path too.
@@ -5192,15 +5440,20 @@ class RmeCompatibilityPlugin(
                     self._toolmap_review_worker = False
                     return
             try:
-                self._handle_tool_review(record)
+                if record.get("record") in ("preflight", "preflight_error"):
+                    self._handle_preflight(record)
+                else:
+                    self._handle_tool_review(record)
             except Exception:
                 self._logger.exception("Could not process printer tool review")
+                if record.get("record") in ("preflight", "preflight_error"):
+                    self._fail_preflight("Could not complete printer checks", record.get("id"))
 
     def _handle_tool_review(self, record):
         """Validate the same mapping and fallback snapshot for LCD and web."""
         with self._state_lock:
             prompt = copy.deepcopy(self._toolmap_review_prompt or self._state.get("prompt") or {})
-            if not self._toolmap_hold_active or not prompt.get("review_id"):
+            if not self._toolmap_hold_active or not prompt.get("review_id") or prompt.get("failed"):
                 return
             if record.get("id") != prompt["review_id"]:
                 if record.get("state") in ("idle", "complete", "cancelled"):
@@ -5211,6 +5464,10 @@ class RmeCompatibilityPlugin(
             state = record.get("state")
             current = self._toolmap_review_prompt or self._state.get("prompt") or {}
             current["native_state"] = state
+            if self._serial_preview and self._serial_preview.get("mapped") and state in ("submitted", "cancelled"):
+                # A terminal review report also recovers a lost PREFLIGHT reply.
+                self._serial_preview = None
+                self._state["prompt"] = current
             if state == "complete":
                 # Only acknowledge a snapshot we actually validated.
                 if prompt.get("commit_revision") != record.get("revision"):

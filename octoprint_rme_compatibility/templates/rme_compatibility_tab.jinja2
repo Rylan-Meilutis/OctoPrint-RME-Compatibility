@@ -8,6 +8,16 @@
     {% include "rme_compatibility_transfer_recovery.jinja2" %}
     <section id="rme-print-controls" class="rme-card" data-bind="visible: tuneAvailable">
         <h4>RME print controls</h4>
+        <p data-bind="visible: bucketSummary, text: bucketSummary"></p>
+        <p role="status" data-bind="visible: heaterStatus, text: heaterStatus, css: {'text-error': tune().heater_fault || tune().heater_held}"></p>
+        <div data-bind="foreach: xlFanRows">
+            <!-- ko if: $root.xlFanValue($data) -->
+            <label><span data-bind="text: label"></span>: <span data-bind="text: $root.xlFanValue($data)"></span></label>
+            <input type="number" class="input-small" min="0" max="100" step="1" placeholder="%" data-bind="attr: {'aria-label': label + ' percent'}, value: draft, enable: $root.xlFanManualEnabled($data)">
+            <button class="btn" data-bind="click: $root.setXlFan, enable: $root.xlFanManualEnabled($data) && draft() !== ''">Apply %</button>
+            <button class="btn" data-bind="click: $root.resetXlFan, enable: $root.tuneEnabled">Auto</button>
+            <!-- /ko -->
+        </div>
         <p>Live printer state. Changes apply during printing without changing saved light profiles.</p>
         <div data-bind="visible: tuneLight() >= 0">
             <label for="rme-light-mode">Chamber light: <strong data-bind="text: ['Off', 'On', 'Locked'][tuneLight()]"></strong></label>
@@ -151,6 +161,24 @@
     </div>
 
     <div id="rme-spool-mapping-host"></div>
+    <p data-bind="visible: hasPreflight">
+        <button class="btn" data-bind="click: showPreflight">Review printer checks…</button>
+        <span data-bind="text: promptMessage"></span>
+    </p>
+    <div id="rme-print-check" class="modal hide" tabindex="-1" role="dialog" aria-labelledby="rme-print-check-title">
+        <div class="modal-header">
+            <button class="close" data-dismiss="modal" aria-label="Hide printer checks">×</button>
+            <h3 id="rme-print-check-title">Printer checks</h3>
+        </div>
+        <div class="modal-body" aria-live="polite">
+            <p data-bind="text: promptMessage"></p>
+            <p class="muted">You can also respond on the printer. Closing this window does not approve the print.</p>
+        </div>
+        <div class="modal-footer" data-bind="foreach: preflightActions">
+            <button class="btn" data-bind="text: label, click: $parent.respondPreflight,
+                css: {'btn-danger': data.action === 'abort', 'btn-primary': data.action === 'empty' || data.action === 'done'}"></button>
+        </div>
+    </div>
     <p data-bind="visible: hasToolmapPrompt"><button class="btn btn-primary" data-bind="click: showToolMapping">Review print tool mapping…</button></p>
     <div id="rme-tool-mapping" class="modal hide fade" tabindex="-1" role="dialog" aria-labelledby="rme-tool-mapping-title" data-bind="event: {mousedown: touchToolmap, keydown: touchToolmap}">
         <div class="modal-header"><button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button><h3 id="rme-tool-mapping-title">Tools and fallback spools for this print</h3></div>

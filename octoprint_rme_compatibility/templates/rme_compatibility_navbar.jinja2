@@ -30,6 +30,9 @@
         </div>
         <small data-bind="text: navbarTransfer().summary"></small>
     </li>
+    <li class="rme-navbar-actions" data-bind="visible: hasPreflight">
+        <button class="btn btn-mini" data-bind="click: showPreflight">Review printer checks</button>
+    </li>
     <li class="rme-navbar-actions" data-bind="visible: hasToolmapPrompt">
         <button class="btn btn-mini btn-primary" data-bind="click: showToolMapping">Review tool mapping</button>
     </li>

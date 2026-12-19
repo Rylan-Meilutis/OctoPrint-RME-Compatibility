@@ -1,5 +1,28 @@
 # Per-print tools and fallback spools
 
+## Before the file starts (9.2.0-RME and newer)
+
+RME holds local text prints while the printer checks the slicer's compatibility
+declarations. The LCD and OctoPrint show the same decision. Continue past an
+informational firmware notice, review any warnings, or cancel. A fatal
+incompatibility requires cancellation. Fix the slice or printer setup before
+starting again. Disabling tool mapping does not turn off these checks.
+
+On printers with a purge bucket, RME also sends the slicer's tool-change
+count, or indexes tool selections when there is no total. If the printer
+predicts an overflow, choose **Empty** and wait for the printer's prompt
+before confirming **Done** after emptying it. **Print** continues with
+monitoring; **Ignore** turns off monitoring for this job only. During a
+print, use the active printer dialog to respond to a full bucket.
+
+You only need to answer once. RME waits for printer confirmation; a mapping
+timeout cannot approve a compatibility warning. If you change tools in
+OctoPrint, check for an additional prompt about the mapped hardware.
+Older firmware without the preview capability keeps the previous mapping
+flow. Continuous Print control-only files do not start a new check.
+
+## Tool selection
+
 Starting a multi-tool job holds file transmission while RME reviews its tools.
 The primary-tool suggestions match material first and minimize RGB color
 distance without assigning one physical tool twice. Fallback buttons offer

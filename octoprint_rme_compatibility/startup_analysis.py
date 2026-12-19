@@ -17,6 +17,7 @@ def fingerprint(path):
 class BackgroundAnalysis:
     def __init__(self):
         self.lock = threading.Lock()
+        self.completed = threading.Condition(self.lock)
         self.results = collections.OrderedDict()
         self.pending = collections.OrderedDict()
         self.running = None
@@ -37,9 +38,23 @@ class BackgroundAnalysis:
                 self.worker.start()
         return None
 
+    def wait_for_tool_index(self, path, reader, capacity, timeout=75):
+        """Only for a held print, off the connector thread. Reuse a warm scan."""
+        key = (fingerprint(path), "tool_changes", (capacity,))
+        self.request(path, "tool_changes", reader, capacity)
+        with self.completed:
+            self.completed.wait_for(
+                lambda: key in self.results or (self.running != key and key not in self.pending),
+                timeout=timeout)
+            result = self.results.get(key)
+        if fingerprint(path) != key[0]:
+            raise ValueError("The selected G-code changed while checking the purge bucket")
+        return result
+
     def _run(self):
         while True:
             with self.lock:
+                self.completed.notify_all()
                 if not self.pending:
                     self.running = None
                     self.worker = None

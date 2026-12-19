@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0b169 — 2026-12-19
+
+- Add 9.2.0-RME release discovery and BBF model validation, including CORE One L INDX and separate localized MINI builds.
+- Hold local text jobs for the printer's firmware and G-code compatibility checks, even without tool mapping. Resolve warnings on the LCD or in OctoPrint. Fatal checks cannot be overridden. Confirm the chosen physical tools before streaming.
+- Show predicted purge bucket overflow before a print and surface mid-print bucket prompts on supported printers. Use the tool-change index when a slicer omits the total. Ignore applies only to the current print.
+- Show bucket fill, XL chamber heater status and supported XL fan controls using live capabilities. Older firmware keeps its existing startup path.
+
 ## 0.1.0b168 — 2026-11-20
 
 - Retire cached live-control/chamber capabilities on startup and every fresh machine snapshot. Firmware that does not advertise them keeps standard M140/M104/M141 G-code, rather than losing heater requests to unsupported RME service commands after reflashing.

@@ -1,6 +1,10 @@
-# Verified against Prusa's published release assets through 2026-11-05.
+# RME release targets, including upstream-style MINI language pairs.
 # Historical release availability, not an upgrade major-version ceiling.
+_ALL_802 = {"coreone", "coreonel", "coreone_indx", "mk4", "mk3.5", "xl", "mini",
+            *("mini-en-" + x for x in ("cs", "de", "es", "fr", "it", "pl", "ja", "uk"))}
 SUPPORTED = {
+    "9.2.0": _ALL_802 | {"coreonel_indx"},
+    "8.0.2": _ALL_802,
     "8.0.0": {"coreone", "coreonel", "coreone_indx", "mk4", "mk3.5"},
     "8.0.1": {"xl", "mini", *("mini-en-" + x for x in ("cs", "de", "es", "fr", "it", "pl", "ja", "uk"))},
     "6.4.2": {"xl", "mini", *("mini-en-" + x for x in ("cs", "de", "es", "fr", "it", "pl", "ja", "uk"))},

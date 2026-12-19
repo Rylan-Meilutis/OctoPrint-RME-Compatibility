@@ -261,6 +261,19 @@ class PauseRecovery(unittest.TestCase):
             p._rme_comm._cancel_preparation_done = Mock()
             self.snapshot(p, phase, state)
             p._rme_comm._cancel_preparation_done.assert_not_called()
+    def test_full_purge_bucket_requires_a_real_response_and_clears_after_lcd_answer(self):
+        p = self.plugin("PAUSED")
+        p._handle_record(dict(record="dialog", workflow="waste_bin", phase="full", state="waiting"))
+        p._handle_record(dict(record="prompt", actions=["Ignore", "Done"]))
+        self.assertEqual(p._state["prompt"]["workflow"], "waste_bin")
+        self.assertEqual(p._state["prompt"]["actions"], ["Ignore", "Done"])
+        self.assertIn("reinstall", p._state["prompt"]["message"])
+        self.assertIn("this print only", p._state["prompt"]["message"])
+        self.assertEqual(p._printer.forced_commands, [])
+        p._handle_record(dict(record="event", type="workflow", workflow="waste_bin", state="closed", seq=1))
+        self.assertIsNone(p._state["prompt"])
+        self.assertEqual(p._rme_comm.state, "PAUSED")  # Wait for actual firmware resume.
+
     def test_collision_dialog_survives_missing_event_and_requires_explicit_response(self):
         p = self.plugin()
         self.snapshot(p, "paused", "ATTENTION")

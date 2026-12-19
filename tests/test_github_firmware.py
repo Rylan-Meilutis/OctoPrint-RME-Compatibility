@@ -68,7 +68,10 @@ class FirmwareReleaseTests(unittest.TestCase):
         self.assertNotIn("6.10.0", fw.SUPPORTED)
         self.assertEqual(fw.SUPPORTED["8.0.0"], {"coreone", "coreonel", "coreone_indx", "mk4", "mk3.5"})
         self.assertEqual(fw.SUPPORTED["8.0.1"], {"xl", "mini", *("mini-en-" + x for x in ("cs", "de", "es", "fr", "it", "pl", "ja", "uk"))})
-        self.assertNotIn("8.0.2", fw.SUPPORTED)
+        self.assertEqual(fw.SUPPORTED["8.0.2"], fw.SUPPORTED["8.0.0"] | fw.SUPPORTED["8.0.1"])
+        self.assertEqual(fw.SUPPORTED["9.2.0"], fw.SUPPORTED["8.0.2"] | {"coreonel_indx"})
+        self.assertEqual(fw.variant_for("Prusa-COREONEL-INDX"), "coreonel_indx")
+        self.assertEqual(fw.variant_for("Prusa-XLP"), "xl")
 
     def test_unsupported_download_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "does not support"):

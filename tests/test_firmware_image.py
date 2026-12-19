@@ -27,6 +27,12 @@ class FirmwareImageTests(unittest.TestCase):
                 ((9, 0, 0), (3, 1, 0), "coreone_indx", False),
                 ((8, 0, 0), (2, 1, 0), "mini", False),
                 ((9, 0, 0), (2, 1, 0), "mini-en-ja", True),
+                ((9, 2, 0), (8, 10, 0), "coreonel_indx", True),
+                ((9, 2, 0), (8, 10, 0), "coreonel", False),
+                ((9, 2, 0), (8, 10, 0), "coreone_indx", False),
+                ((9, 2, 0), (7, 10, 0), "coreonel_indx", False),
+                ((9, 2, 0), (8, 1, 0), "coreonel_indx", False),
+                ((8, 0, 2), (8, 10, 0), "coreonel_indx", False),
             ]
             for version, model, expected, valid in cases:
                 image.seek(0)
